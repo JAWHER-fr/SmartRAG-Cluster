@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SmartRAG cluster</title>
+<style>
+:root{--bg:#1e1e2e;--p:#2a2a3c;--t:#f0f0f5;--m:#9a9ab0;--ac:#5b5bd6;--ok:#5fd38d;--w:#ffb347;--ko:#ff6b6b}
+*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:var(--bg);color:var(--t);height:100vh;display:flex;flex-direction:column}
+header{padding:10px 16px;background:var(--p);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header h1{font-size:16px;margin:0;flex:1}input,button{font:inherit;border:0;border-radius:6px;padding:7px 10px;background:var(--bg);color:var(--t)}
+button{background:var(--ac);cursor:pointer}button:disabled{opacity:.5}
+main{flex:1;display:flex;min-height:0}aside{width:270px;background:var(--p);padding:12px;overflow:auto;border-right:1px solid var(--bg)}
+aside h2{font-size:12px;color:var(--m);text-transform:uppercase;margin:14px 0 6px}.item{padding:6px 8px;border-radius:6px;cursor:pointer;margin-bottom:3px;background:var(--bg);font-size:13px}
+.item.sel{outline:1px solid var(--ac)}.noeud{display:flex;gap:8px;align-items:center;padding:5px 0;font-size:13px}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--ko)}.dot.libre{background:var(--ok)}.dot.occupe{background:var(--w)}
+section{flex:1;display:flex;flex-direction:column;min-width:0}#chat{flex:1;overflow:auto;padding:16px}
+.msg{max-width:75%;padding:9px 12px;border-radius:10px;margin-bottom:10px;white-space:pre-wrap;line-height:1.4}
+.msg.user{background:var(--ac);margin-left:auto}.msg.assistant{background:var(--p)}.msg small{display:block;color:var(--m);margin-top:5px;font-size:11px}
+.info{color:var(--w);font-size:12px;margin:4px 0 10px}form{display:flex;gap:8px;padding:12px;background:var(--p)}form input{flex:1}
+#login{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;color:var(--m)}
+</style>
+</head>
+<body>
+<header>
+  <h1>SmartRAG cluster</h1>
+  <label id="userLabel">Utilisateur <input id="user" size="22"></label><span id="moi"></span><button id="deco" hidden>Se déconnecter</button>
+  <button id="nouveau">Nouvelle conversation</button>
+  <button id="fichierBtn">Envoyer un fichier</button>
+  <input id="fichier" type="file" hidden>
+</header>
+<main>
+  <div id="login" hidden><p>Connecte-toi avec ton compte Google pour retrouver tes conversations et tes documents.</p><div id="gbtn"></div></div>
+  <aside>
+    <h2>Cluster</h2><div id="cluster"></div>
+    <h2>Documents</h2><div id="docs"></div>
+    <h2>Conversations</h2><div id="convs"></div>
+  </aside>
+  <section>
+    <div id="chat"></div>
+    <form id="form"><input id="q" placeholder="Pose une question sur tes documents..." autocomplete="off"><button id="envoyer">Envoyer</button></form>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let noeuds = [location.origin];          // complété avec le pair au chargement
+let convId = null, historique = [], docSel = null;
+let auth = "dev", jeton = sessionStorage.jeton || null;   // "google" : le jeton remplace le champ Utilisateur
+$("user").value = localStorage.user || "demo@local";
+$("user").onchange = () => { localStorage.user = $("user").value; convId = null; recharger(); };
+const user = () => $("user").value.trim() || "demo@local";
+const entetesAuth = () => auth === "google" ? { Authorization: "Bearer " + jeton } : { "X-User": user() };
+const afficherLogin = on => { $("login").hidden = !on; document.querySelector("section").hidden = on; };
+const emailDe = j => { try { return JSON.parse(atob(j.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).email; } catch (e) { return ""; } };
+function connecte(j) {
+  jeton = j; sessionStorage.jeton = j; $("moi").textContent = emailDe(j); $("deco").hidden = false;
+  afficherLogin(false); convId = null; recharger();
+}
+$("deco").onclick = () => {
+  sessionStorage.removeItem("jeton"); jeton = null; $("moi").textContent = ""; $("deco").hidden = true;
+  google.accounts.id.disableAutoSelect(); afficherLogin(true);
+};
+async function initAuth() {
+  const c = await (await fetch(location.origin + "/config")).json();
+  auth = c.auth; if (auth !== "google") return;
+  $("userLabel").hidden = true;
+  await new Promise((ok, ko) => { const s = document.createElement("script"); s.src = "https://accounts.google.com/gsi/client"; s.onload = ok; s.onerror = ko; document.head.append(s); });
+  google.accounts.id.initialize({ client_id: c.client_id, callback: r => connecte(r.credential) });
+  google.accounts.id.renderButton($("gbtn"), { theme: "filled_blue", size: "large" });
+  if (jeton && emailDe(jeton)) connecte(jeton); else afficherLogin(true);
+}
+const attendre = ms => new Promise(r => setTimeout(r, ms));
+
+function info(texte) { const d = document.createElement("div"); d.className = "info"; d.textContent = texte; $("chat").append(d); $("chat").scrollTop = 1e9; }
+function bulle(role, texte, pied) {
+  const d = document.createElement("div"); d.className = "msg " + role; d.textContent = texte;
+  if (pied) { const s = document.createElement("small"); s.textContent = pied; d.append(s); }
+  $("chat").append(d); $("chat").scrollTop = 1e9;
+}
+
+// Appel au cluster : suit la redirection, bascule si un nœud tombe, patiente si tout est occupé.
+async function appeler(chemin, opts = {}, verbeux = true) {
+  let ordre = [...noeuds], cible = ordre[0];
+  for (let i = 0; i < 15; i++) {
+    let r;
+    try {
+      r = await fetch(cible + chemin, { ...opts, headers: { ...(opts.headers || {}), ...entetesAuth(), "X-Web": "1" } });
+    } catch (e) {
+      if (verbeux) info(`${cible} injoignable -> bascule sur l'autre nœud`);
+      ordre = [...ordre.slice(1), ordre[0]]; cible = ordre[0]; await attendre(500); continue;
+    }
+    const data = await r.json();
+    if (r.status === 401) { sessionStorage.removeItem("jeton"); afficherLogin(true); throw new Error("connexion requise"); }
+    if (r.status === 409 && data.redirection) {       // nœud occupé -> on va chez le pair
+      const nouveau = new URL(data.redirection).origin;
+      if (verbeux) info(`${cible} occupé -> redirection vers ${nouveau}`);
+      cible = nouveau; continue;
+    }
+    if (r.status === 503) {                           // tout le monde est occupé
+      if (verbeux) info("Tous les nœuds sont occupés, nouvel essai dans 2 s...");
+      ordre = [...ordre.slice(1), ordre[0]]; cible = ordre[0]; await attendre(2000); continue;
+    }
+    return { data, ok: r.ok, noeud: cible };
+  }
+  throw new Error("aucun nœud disponible");
+}
+
+function afficherConversation() {
+  $("chat").textContent = "";
+  historique.filter(m => m.conv_id === convId).forEach(m => bulle(m.role, m.contenu));
+  const ids = [...new Set(historique.map(m => m.conv_id))];
+  $("convs").textContent = "";
+  ids.forEach(id => {
+    const premier = historique.find(m => m.conv_id === id && m.role === "user");
+    const d = document.createElement("div"); d.className = "item" + (id === convId ? " sel" : "");
+    d.textContent = premier ? premier.contenu.slice(0, 38) : id; d.onclick = () => { convId = id; afficherConversation(); };
+    $("convs").append(d);
+  });
+}
+
+async function recharger() {
+  try {
+    const h = await appeler("/historique", {}, false); historique = h.data;
+    if (!convId && historique.length) convId = historique[historique.length - 1].conv_id;
+    afficherConversation();
+    const d = await appeler("/documents", {}, false); $("docs").textContent = "";
+    d.data.forEach(doc => {
+      const e = document.createElement("div"); e.className = "item" + (doc.id === docSel ? " sel" : "");
+      e.textContent = `${doc.nom} (${doc.indexes}/${doc.morceaux})`; e.title = "Clique pour limiter les questions à ce document";
+      e.onclick = () => { docSel = docSel === doc.id ? null : doc.id; recharger(); }; $("docs").append(e);
+    });
+  } catch (e) { info("Impossible de joindre le cluster : " + e.message); }
+}
+
+$("form").onsubmit = async ev => {
+  ev.preventDefault();
+  const q = $("q").value.trim(); if (!q) return;
+  $("q").value = ""; $("envoyer").disabled = true;
+  if (!convId) convId = Math.random().toString(16).slice(2, 10);
+  bulle("user", q);
+  try {
+    const r = await appeler("/question", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: q, conv_id: convId, doc_id: docSel }) });
+    const src = r.data.sources && r.data.sources.length ? ` · ${r.data.sources.length} source(s)` : "";
+    bulle("assistant", r.data.reponse || r.data.erreur, `nœud ${r.data.noeud || "?"} · ${r.data.duree || 0} s${src}`);
+    setTimeout(recharger, 1500);
+  } catch (e) { info("Erreur : " + e.message); }
+  $("envoyer").disabled = false;
+};
+
+$("fichierBtn").onclick = () => $("fichier").click();
+$("fichier").onchange = async () => {
+  const f = $("fichier").files[0]; if (!f) return;
+  const fd = new FormData(); fd.append("fichier", f); info(`Envoi de ${f.name}...`);
+  try {
+    const r = await appeler("/document", { method: "POST", body: fd });
+    if (!r.ok) info("Refusé : " + r.data.erreur);
+    else info(`${f.name} indexé : ${r.data.morceaux} morceaux, mode ${r.data.mode} ` +
+      `(${Object.entries(r.data.repartition).map(([n, v]) => n + ":" + v).join(" / ")}) en ${r.data.duree} s`);
+    recharger();
+  } catch (e) { info("Erreur : " + e.message); }
+  $("fichier").value = "";
+};
+$("nouveau").onclick = () => { convId = null; $("chat").textContent = ""; afficherConversation(); };
+
+async function etatCluster() {
+  $("cluster").textContent = "";
+  for (const n of noeuds) {
+    const l = document.createElement("div"); l.className = "noeud"; let dot = "dot", txt = n.replace("http://", "") + " : en panne";
+    try {
+      const s = await (await fetch(n + "/statut", { signal: AbortSignal.timeout(1500) })).json();
+      dot += s.charge ? " occupe" : " libre";
+      const evts = Object.values(s.vecteur).reduce((a, b) => a + b, 0);
+      txt = `${s.noeud} · ${s.charge ? "occupé" : "libre"} · ${evts} évènements`;
+    } catch (e) {}
+    l.innerHTML = `<span class="${dot}"></span>`; l.append(txt); $("cluster").append(l);
+  }
+}
+
+(async () => {
+  try {                                  // découvre l'autre nœud grâce au statut de celui-ci
+    const s = await (await fetch(location.origin + "/statut")).json();
+    if (s.pair && s.pair.url) noeuds.push(s.pair.url);
+  } catch (e) {}
+  await initAuth(); if (auth === "dev") await recharger(); etatCluster(); setInterval(etatCluster, 3000); setInterval(recharger, 10000);
+})();
+</script>
+</body>
+</html>

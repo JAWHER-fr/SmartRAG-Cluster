@@ -1,0 +1,8 @@
+flask
+psycopg[binary]
+requests
+numpy
+pypdf
+python-docx
+google-auth
+cachecontrol
